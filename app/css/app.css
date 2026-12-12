@@ -1466,8 +1466,43 @@
   color: var(--dsc-text-2);
 }
 
+/* The model roster is the one pop-up whose height is unbounded: every extra
+   provider or model adds a row, and nothing here ever stopped the box from
+   growing. It is absolutely positioned inside .dsc-root, which is
+   height:100% + overflow:hidden, so the surplus was simply clipped — no
+   scrollbar, no way to reach the last providers.
+   Cap the box and let the option list do the scrolling instead. 420px shows
+   roughly eight rows, enough to read the current provider and compare with
+   its neighbours, while keeping the panel clear of the composer.
+   min() against the root keeps it inside a short window as well. */
 .dsc-think-pop.dsc-model-pop {
   width: 260px;
+  display: flex;
+  flex-direction: column;
+  max-height: min(420px, calc(100% - 16px));
+  overflow: hidden;
+}
+
+.dsc-model-pop [data-role="model-options"] {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsc-border-3) transparent;
+}
+
+.dsc-model-pop [data-role="model-options"]::-webkit-scrollbar {
+  width: 8px;
+}
+
+.dsc-model-pop [data-role="model-options"]::-webkit-scrollbar-thumb {
+  background: var(--dsc-border-3);
+  border-radius: 999px;
+}
+
+.dsc-model-pop [data-role="model-options"]::-webkit-scrollbar-track {
+  background: transparent;
 }
 
 .dsc-think-trigger {
