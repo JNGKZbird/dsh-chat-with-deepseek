@@ -1,6 +1,6 @@
 # 和 DeepSeek 一起聊天吧！
 
-**DSH Chat with DeepSeek** · DSH DeepSeek 网页聊天复刻插件 · v0.6.6（2026-11-25）
+**DSH Chat with DeepSeek** · DSH DeepSeek 网页聊天复刻插件 · v0.6.7（2026-11-28）
 
 > 「和 DeepSeek 一起聊天吧！」（DSH Chat with DeepSeek）是 DSH 的 DeepSeek 网页聊天复刻插件。主聊天面按 chat.deepseek.com 自绘复刻；普通聊天只走宿主 ctx.llm.stream() 的单次无工具调用，只保留联网搜索；其他 DSH 工具、技能与 MCP 全部不注入。另加对话树、导航轨、全树导入/导出、TTS/ASR/识图与任意 DSH 模型支持。
 
@@ -53,6 +53,7 @@ DSH 默认是给开发者准备的 agent harness：每次对话会带工具、�
 - **搬家**：官方 v3 ZIP/链接全树导入，预览 + 撤销；导出可带 TTS WAV。
 - **语音/识图**：stella/tide 朗读、文件 ASR、识图委派；附件 20 个、单个 100MB。
 - **模型/数据**：任意 DSH 模型、会话级记忆；`sessions.json` 本地优先，无条数上限。
+- **安全**：同源门卫三查（Host 回环 / Origin 同源 / 拒绝 cross-site），会话与 Key 不出本机。
 
 ## 界面复刻
 
@@ -153,6 +154,50 @@ DSH 默认是给开发者准备的 agent harness：每次对话会带工具、�
 
 ![设置：导入、导出、应用能力、TTS 音色](docs/screenshots/settings.png)
 
+## 安全模型
+
+一句话：**本地优先、最小暴露、可验证。** 插件跑在 DSH 的回环 Web 服务上，路由前缀 `/dsh-deepseek-chat`；除宿主自身的校验外，每个请求还要先过插件自己的同源门卫。
+
+### 同源门卫
+
+`lib/index.js` 的 `isTrusted()` 在 `handle()` 入口对**所有**请求先判一次，不通过直接 403，不解析请求体：
+
+1. **Host 必须是回环**：`127.0.0.1` / `localhost` / `[::1]`——挡 DNS rebinding（恶意域名解析到 127.0.0.1 后伪装同源）。
+2. **带 Origin 时必须同源**：`Origin` 的 host 必须等于 `Host`——挡恶意网页的 fetch/XHR/表单 POST。
+3. **拒绝跨站标记**：`Sec-Fetch-Site: cross-site` 一律 403——兜住没有 Origin 的跨站请求（图片/脚本类）。
+
+三条同时满足才放行。正常 UI 的同源请求、地址栏直接打开（无 Origin）不受影响。
+
+### 边界与取舍
+
+- 门卫防的是**浏览器里的其它网站**，不是本机同用户的其它进程——同用户进程本就能直接读 `sessions.json`，不在威胁模型内。
+- Host 钉死回环：把 DSH 挂上反向代理、局域网或公网时，本插件路由会全部 403。这是刻意取舍——宁可不支持远程，也不把聊天接口暴露到非回环。
+- 无 Origin 的顶层导航允许通过；跨源页面读不到响应体，写操作需要 Origin / `Sec-Fetch-Site`，不构成跨站调用。
+- 不上传会话、不内置遥测；API Key 不进入网页、不写插件配置（见「数据与隐私」）。
+
+### 自检
+
+2026-12-12 对 0.6.7 实测：
+
+| 请求 | 结果 |
+|---|---|
+| 同源正常请求 | 200 |
+| `Origin: https://evil.com` | 403 |
+| `Sec-Fetch-Site: cross-site` | 403 |
+| `Host: evil.example` | 403 |
+| `POST /api/config` + 恶意 Origin | 403 |
+
+复现（把 `<port>` 换成 DSH 实际端口）：
+
+```sh
+curl -s -o /dev/null -w '%{http_code}\n' \
+  -H 'Origin: https://evil.com' \
+  http://127.0.0.1:<port>/dsh-deepseek-chat/api/selfcheck
+# 期望 403；去掉 -H 'Origin: ...' 则期望 200
+```
+
+发现绕过或其它安全问题，请通过 GitHub Security Advisory 私下报告，不要先开公开 issue。
+
 ## 快速开始
 
 前置：DeepSeek Harness `>=0.2.0-rc.1 <0.3.0-0`；当前版本未发布 npm/Release，从本地目录安装。
@@ -251,6 +296,10 @@ python -m http.server 8099 --bind 127.0.0.1
 ### 数据存在哪？会上传吗？
 
 会话在 `$DSH_HOME/dsh-deepseek-chat/sessions.json`，本机优先；链接导入走宿主代理；插件不上传会话，也不内置遥测。
+
+### 别的网站能调用插件接口吗？
+
+不能。插件对每个请求做同源门卫：Host 必须回环、Origin 必须同源、拒绝 `Sec-Fetch-Site: cross-site`，否则 403。自检方法和边界见「安全模型」。
 
 ### 换机器/重装怎么备份？
 
