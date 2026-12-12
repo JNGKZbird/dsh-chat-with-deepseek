@@ -4797,7 +4797,26 @@
       modelPop.hidden = false;
       modelPop.style.left = '0px';
       modelPop.style.top = '0px';
+      // Bound the height BEFORE measuring it. The stylesheet above already caps
+      // this pop-up, but it cannot be relied on alone: the host injects app.css
+      // once and never refetches it (ensureApp() short-circuits on the existing
+      // <link>), so a pop-up opened by an old cached client keeps the old rules
+      // and grows past the root again. Applying the same cap inline makes the
+      // measured popH trustworthy either way, which is what the clamp below
+      // depends on.
       const rootRect = root.getBoundingClientRect();
+      const availH = Math.min(420, Math.max(160, rootRect.height - 16));
+      modelPop.style.display = 'flex';
+      modelPop.style.flexDirection = 'column';
+      modelPop.style.maxHeight = `${availH}px`;
+      modelPop.style.overflow = 'hidden';
+      const optionsEl = modelPop.querySelector('[data-role="model-options"]');
+      if (optionsEl) {
+        optionsEl.style.flex = '1 1 auto';
+        optionsEl.style.minHeight = '0';
+        optionsEl.style.overflowY = 'auto';
+        optionsEl.style.overscrollBehavior = 'contain';
+      }
       const rect = trigger.getBoundingClientRect();
       const popW = modelPop.offsetWidth;
       const popH = modelPop.offsetHeight;
@@ -4805,6 +4824,9 @@
       left = Math.min(Math.max(8, left), Math.max(8, rootRect.width - popW - 8));
       let top = rect.top - rootRect.top - popH - 8;
       if (top < 8) top = rect.bottom - rootRect.top + 8;
+      // A tall roster flips the pop-up below the trigger, which can still push
+      // its bottom past the root; pull it back so the last option stays reachable.
+      if (top + popH > rootRect.height - 8) top = Math.max(8, rootRect.height - popH - 8);
       modelPop.style.left = `${Math.round(left)}px`;
       modelPop.style.top = `${Math.round(top)}px`;
     }
@@ -4827,6 +4849,10 @@
       if (modelTrigger) modelTrigger.setAttribute('aria-expanded', 'false');
       modelTrigger = null;
       modelPop.hidden = true;
+      // positionModelPop writes display:flex inline so the cap holds without a
+      // refetched stylesheet; an inline display beats .dsc-think-pop[hidden]'s
+      // display:none, so it has to be cleared here or the pop-up never closes.
+      modelPop.style.display = '';
     }
 
     function findAvailableModel(provider, model) {
@@ -7654,5 +7680,5 @@ ${summaryText}`);
     };
   }
 
-  window.DSChat = { mount, version: '2.27.4' };
+  window.DSChat = { mount, version: '2.27.5' };
 })();
