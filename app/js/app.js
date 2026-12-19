@@ -799,36 +799,129 @@
 
   // Host persistence: localStorage is the fast mirror, sessions.json is the
   // durable copy shared by every DSH window. Standalone servers simply 404.
+  // Saving is gated on a successful hydration so a window that failed to load
+  // the history can never overwrite it with an empty in-memory state.
   let hostSessionsAvailable = false;
+  let hostHydratedOk = false;
+  let hostSavedAt = 0;
+  let hostHydrateEpoch = 0;
   let hostSaveTimer = null;
-  let hostSaveBody = null;
+  let hostSavePending = null;
+  let hostSaveInFlight = false;
+  let hostSaveQueued = false;
+  let hostSaveForce = false;
+  let hostHydrateWarnedAt = 0;
+  let hostShrinkWarnedAt = 0;
+  let hostStaleWarnedAt = 0;
   // Big imports (the official export can be tens of MB of text) cannot fit
   // in localStorage; once that happens the host sessions.json is the only
   // durable mirror. Keep this flag for the rest of the window's life.
   let localMirrorDisabled = false;
   const LOCAL_MIRROR_LIMIT = 3_000_000;
 
+  // Explicit user deletions (single, multi-select, undo import, legacy
+  // cleanup) may legitimately shrink the history far more than ordinary
+  // edits, so the next save carries the host's `force` flag.
+  function allowShrinkOnNextHostSave() {
+    hostSaveForce = true;
+  }
+
+  function warnHostOnce(kind, message) {
+    const now = Date.now();
+    if (kind === 'hydrate') {
+      if (now - hostHydrateWarnedAt < 15_000) return;
+      hostHydrateWarnedAt = now;
+    } else if (kind === 'shrink') {
+      if (now - hostShrinkWarnedAt < 15_000) return;
+      hostShrinkWarnedAt = now;
+    } else {
+      if (now - hostStaleWarnedAt < 15_000) return;
+      hostStaleWarnedAt = now;
+    }
+    window.dispatchEvent(new CustomEvent('dsc:host-warning', { detail: { kind, message } }));
+  }
+
+  function buildHostSaveBody(sessions, baseSavedAt) {
+    const payload = {
+      savedAt: Date.now(),
+      baseSavedAt,
+      sessions: sessionsForPersistence(sessions),
+    };
+    if (hostSaveForce) payload.force = true;
+    return JSON.stringify(payload);
+  }
+
+  function flushHostSave() {
+    if (!hostSessionsAvailable || !hostHydratedOk) return;
+    if (hostSaveInFlight) {
+      if (hostSavePending) hostSaveQueued = true;
+      return;
+    }
+    const pending = hostSavePending;
+    if (!pending) return;
+    hostSavePending = null;
+    hostSaveInFlight = true;
+    hostSaveQueued = false;
+    // Our own successful PUTs advance hostSavedAt; a hydration invalidates the
+    // snapshot a save was scheduled from, so keep its original base then (the
+    // host will answer 409 stale if the file really changed meanwhile).
+    const baseSavedAt = pending.epoch === hostHydrateEpoch ? hostSavedAt : pending.baseSavedAt;
+    let body;
+    try {
+      body = buildHostSaveBody(pending.sessions, baseSavedAt);
+    } catch {
+      hostSaveInFlight = false;
+      return;
+    }
+    const done = () => {
+      hostSaveInFlight = false;
+      if (hostSaveQueued && hostSavePending) {
+        hostSaveQueued = false;
+        flushHostSave();
+      }
+    };
+    fetch(new URL('sessions', API_BASE), {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body,
+    }).then(async (response) => {
+      if (response.ok) {
+        const data = await response.json().catch(() => ({}));
+        if (Number.isFinite(Number(data.savedAt))) hostSavedAt = Number(data.savedAt);
+        hostSaveForce = false;
+        done();
+        return;
+      }
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 409 && data.error === 'sessions_shrink') {
+        hostSaveForce = false;
+        warnHostOnce('shrink', `已阻止覆盖历史记录（原有 ${data.existing ?? '?'} 个对话，本次 ${data.incoming ?? '?'} 个）；可在 设置 → 本地备份 恢复`);
+      } else if (response.status === 409 && data.error === 'sessions_stale') {
+        hostSaveForce = false;
+        warnHostOnce('stale', '对话记录已在其他地方更新，正在重新同步…');
+        window.dispatchEvent(new CustomEvent('dsc:host-stale'));
+      } else if (response.status === 409 && data.error === 'sessions_unreadable') {
+        hostSaveForce = false;
+        warnHostOnce('hydrate', '会话文件无法读取，已暂停自动保存以免覆盖旧记录');
+      } else {
+        window.dispatchEvent(new CustomEvent('dsc:host-save-failed', { detail: { status: response.status } }));
+      }
+      done();
+    }).catch(() => {
+      // Host unavailable mid-session: the mirror may be the only copy, so
+      // surface it instead of failing silently.
+      window.dispatchEvent(new CustomEvent('dsc:host-save-failed', { detail: { status: 0 } }));
+      done();
+    });
+  }
+
   function scheduleHostSave(sessions) {
-    hostSaveBody = JSON.stringify({ savedAt: Date.now(), sessions: sessionsForPersistence(sessions) });
+    if (!hostSessionsAvailable || !hostHydratedOk) return;
+    hostSavePending = { sessions, epoch: hostHydrateEpoch, baseSavedAt: hostSavedAt };
     if (hostSaveTimer) return;
     hostSaveTimer = setTimeout(() => {
-      const body = hostSaveBody;
       hostSaveTimer = null;
-      hostSaveBody = null;
-      const fail = (status) => window.dispatchEvent(
-        new CustomEvent('dsc:host-save-failed', { detail: { status } }),
-      );
-      fetch(new URL('sessions', API_BASE), {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json' },
-        body,
-      }).then((response) => {
-        if (!response.ok) fail(response.status);
-      }).catch(() => {
-        // Host unavailable mid-session: the mirror may be the only copy, so
-        // surface it instead of failing silently.
-        fail(0);
-      });
+      flushHostSave();
     }, 300);
   }
 
@@ -858,7 +951,7 @@
         try { localStorage.removeItem(SESSIONS_KEY); } catch { /* ignore */ }
       }
     }
-    if (hostSessionsAvailable) scheduleHostSave(sessions);
+    if (hostSessionsAvailable && hostHydratedOk) scheduleHostSave(sessions);
   }
 
   function titleFromText(text) {
@@ -1192,6 +1285,13 @@
                 <span class="dsc-settings-desc">仅文本，或连同已合成的 TTS 语音</span>
               </span>
             </button>
+            <button class="dsc-settings-item" data-act="settings-backups">
+              <span class="dsc-settings-ico">${icon('history', 18)}</span>
+              <span class="dsc-settings-text">
+                <span class="dsc-settings-main">本地备份</span>
+                <span class="dsc-settings-desc">宿主每次保存前自动保留的最近 3 份历史记录</span>
+              </span>
+            </button>
             <div class="dsc-settings-item is-static" data-role="last-import" hidden>
               <span class="dsc-settings-ico">${icon('importFile', 18)}</span>
               <span class="dsc-settings-text">
@@ -1332,6 +1432,10 @@
               <span class="dsc-export-option-title">文本 + TTS 语音</span>
               <span class="dsc-export-option-desc" data-role="export-tts-desc">附带已合成 WAV；官方导入器会忽略扩展目录</span>
             </button>
+            <button class="dsc-export-option" data-act="export-mode" data-export-mode="backup" type="button">
+              <span class="dsc-export-option-title">插件备份（JSON）</span>
+              <span class="dsc-export-option-desc">本插件自己的完整格式：分支、思考、来源、摘要与语音标记，可原样导回本插件</span>
+            </button>
           </div>
           <div class="dsc-import-foot">
             <span class="dsc-import-count" data-role="export-count"></span>
@@ -1360,6 +1464,22 @@
               <button class="dsc-import-cancel" data-act="import-preview-cancel" type="button">取消</button>
               <button class="dsc-import-go" data-act="import-preview-confirm" type="button" disabled>导入选中的 0 个</button>
             </div>
+          </div>
+        </div>
+      </div>
+      <div class="dsc-import-overlay" data-role="backups" hidden>
+        <div class="dsc-import-card" role="dialog" aria-modal="true" aria-labelledby="dsc-backups-title">
+          <div class="dsc-import-head">
+            <div>
+              <h2 class="dsc-import-title" id="dsc-backups-title">本地备份</h2>
+              <p class="dsc-import-sub" data-role="backups-summary">每次保存前自动保留最近 3 份</p>
+            </div>
+            <button class="dsc-icon-btn" data-act="backups-close" title="关闭" aria-label="关闭">${icon('close', 18)}</button>
+          </div>
+          <div class="dsc-import-list" data-role="backups-list" aria-label="本地备份"></div>
+          <div class="dsc-import-foot">
+            <span class="dsc-import-count">恢复前会先让你确认要恢复哪些对话</span>
+            <button class="dsc-import-cancel" data-act="backups-close" type="button">关闭</button>
           </div>
         </div>
       </div>
@@ -1548,10 +1668,13 @@
     const exportSummaryEl = $('[data-role="export-summary"]');
     const exportCountEl = $('[data-role="export-count"]');
     const exportTtsDescEl = $('[data-role="export-tts-desc"]');
+    const backupsEl = $('[data-role="backups"]');
+    const backupsSummaryEl = $('[data-role="backups-summary"]');
+    const backupsListEl = $('[data-role="backups-list"]');
     const readmeEl = $('[data-role="readme"]');
     const readmeBodyEl = $('[data-role="readme-body"]');
     let readmeMarkdown = '';
-    let readmeVersion = '0.6.6';
+    let readmeVersion = '0.7.0';
     let readmeLoading = null;
     let readmeCloseTimer = null;
     let exportState = null;
@@ -2914,6 +3037,7 @@
         settingsCloseTimer = null;
       }
       closeCapabilities(true);
+      closeBackupsPanel(true);
       renderTtsVoice();
       renderSettingsCapabilities();
       renderLastImport();
@@ -3184,6 +3308,7 @@
       ids.forEach((id) => abortSessionStream(id));
       state.sessions = state.sessions.filter((session) => !ids.includes(session.id));
       void pruneTtsCache();
+      allowShrinkOnNextHostSave();
       storeSessions(state.sessions);
       if (activeDeleted) {
         state.activeId = null;
@@ -3748,6 +3873,7 @@
       if (!exportPreviewEl) return;
       closeSettings();
       closeImportPreview();
+      closeBackupsPanel(true);
       closeCapabilities(true);
       exportState = null;
       exportPreviewEl.hidden = false;
@@ -3794,7 +3920,8 @@
         showToast('没有可导出的对话');
         return;
       }
-      const selectedMode = mode === 'tts' && exportState.tts.entries.length ? 'tts' : 'text';
+      const selectedMode = mode === 'backup' ? 'backup'
+        : (mode === 'tts' && exportState.tts.entries.length ? 'tts' : 'text');
       exportState.busy = true;
       const optionButtons = [...exportPreviewEl.querySelectorAll('[data-export-mode]')];
       optionButtons.forEach((button) => { button.disabled = true; });
@@ -3804,6 +3931,25 @@
       if (titleNode) titleNode.innerHTML = '<span class="dsc-spinner" aria-hidden="true"></span>导出中…';
       chosen?.classList.add('is-busy');
       try {
+        const date = new Date();
+        const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+        if (selectedMode === 'backup') {
+          // Our own full-fidelity format: the same shape the host persists
+          // in sessions.json, so it restores branches, reasoning, sources,
+          // summaries and TTS flags exactly.
+          const payload = {
+            format: 'dsh-chat-with-deepseek/sessions',
+            version: 1,
+            savedAt: Date.now(),
+            generator: 'dsh-chat-with-deepseek',
+            sessions: sessionsForPersistence(state.sessions),
+          };
+          const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
+          downloadExportBlob(blob, `dsh-chat-backup-${stamp}.json`);
+          closeExportDialog();
+          showToast(`已导出插件备份：${payload.sessions.length} 个对话`, { success: true, top: true });
+          return;
+        }
         const zip = new JSZip();
         zip.file('manifest.json', JSON.stringify({ export_format_version: 3 }));
         zip.file('deepseek_local.json', JSON.stringify({
@@ -3849,8 +3995,6 @@
             if (percent < 100) showToast(`正在导出… ${percent}%`);
           }
         });
-        const date = new Date();
-        const stamp = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
         downloadExportBlob(blob, `deepseek_data-${stamp}.zip`);
         closeExportDialog();
         showToast(`已导出 ${index.length} 个对话${selectedMode === 'tts' ? `（含 ${exportState?.tts?.entries?.length || 0} 条语音）` : ''}`, {
@@ -3868,6 +4012,114 @@
           button.disabled = !exportState.sessions.length
             || (button.dataset.exportMode === 'tts' && !exportState.tts.entries.length);
         });
+      }
+    }
+
+    // ---- host backups (本地备份) -------------------------------------
+    // The host keeps the previous three versions of sessions.json. Restoring
+    // loads one of them into the normal import preview, so the user still
+    // picks what to bring back and local-only choices (pin/TTS) survive.
+    function backupsPanelOpen() {
+      return !!(backupsEl && !backupsEl.hidden);
+    }
+
+    function closeBackupsPanel(immediate = false) {
+      if (!backupsEl || backupsEl.hidden) return;
+      backupsEl.classList.remove('show');
+      if (immediate) {
+        backupsEl.hidden = true;
+        return;
+      }
+      const timer = setTimeout(() => {
+        timers.delete(timer);
+        if (!backupsEl.classList.contains('show')) backupsEl.hidden = true;
+      }, 140);
+      timers.add(timer);
+    }
+
+    function formatBackupBytes(bytes) {
+      const value = Number(bytes) || 0;
+      if (value >= 1024 * 1024) return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+      if (value >= 1024) return `${Math.round(value / 1024)} KB`;
+      return `${value} B`;
+    }
+
+    function renderBackupsList(backups) {
+      if (!backupsListEl) return;
+      if (!backups.length) {
+        backupsListEl.innerHTML = '<div class="dsc-import-empty">暂无本地备份（宿主会在每次保存前自动生成）</div>';
+        return;
+      }
+      backupsListEl.innerHTML = backups.map((item) => {
+        const when = Number(item.savedAt || item.mtime) || 0;
+        const meta = [
+          formatImportDate(when),
+          Number.isFinite(Number(item.count)) ? `${Number(item.count)} 个对话` : '',
+          formatBackupBytes(item.size),
+        ].filter(Boolean).join(' · ');
+        const disabled = item.corrupt || !(Number(item.count) > 0);
+        return `<div class="dsc-import-row dsc-backup-row">
+          <span class="dsc-import-row-main">
+            <span class="dsc-import-row-title">${escapeHtml(String(item.name || '备份'))}</span>
+            <span class="dsc-import-row-meta">${escapeHtml(meta || '未知内容')}</span>
+          </span>
+          <button class="dsc-settings-undo" data-act="restore-backup" data-backup-name="${escapeHtml(String(item.name || ''))}" type="button"${disabled ? ' disabled' : ''}>恢复…</button>
+        </div>`;
+      }).join('');
+    }
+
+    async function openBackupsPanel() {
+      if (!backupsEl) return;
+      closeSettings();
+      closeImportPreview();
+      closeExportDialog();
+      closeCapabilities(true);
+      backupsEl.hidden = false;
+      backupsEl.classList.remove('show');
+      if (backupsSummaryEl) backupsSummaryEl.textContent = '正在读取备份列表…';
+      if (backupsListEl) backupsListEl.innerHTML = '<div class="dsc-import-empty">正在读取…</div>';
+      requestAnimationFrame(() => requestAnimationFrame(() => backupsEl.classList.add('show')));
+      setTimeout(() => backupsEl.classList.add('show'), 80);
+      try {
+        const response = await fetch(new URL('sessions/backups', API_BASE), { signal, cache: 'no-store' });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        const backups = Array.isArray(data.backups) ? data.backups : [];
+        if (backupsSummaryEl) {
+          backupsSummaryEl.textContent = backups.length
+            ? `最近 ${backups.length} 份自动备份 · 由宿主在每次保存前生成`
+            : '暂无本地备份';
+        }
+        renderBackupsList(backups);
+      } catch {
+        if (backupsSummaryEl) backupsSummaryEl.textContent = '当前环境不支持本地备份';
+        if (backupsListEl) backupsListEl.innerHTML = '<div class="dsc-import-empty">无法读取宿主备份</div>';
+      }
+    }
+
+    async function restoreBackup(name) {
+      if (!name) return;
+      showToast('正在读取备份…');
+      try {
+        const response = await fetch(
+          new URL(`sessions/backup?name=${encodeURIComponent(name)}`, API_BASE),
+          { signal, cache: 'no-store' },
+        );
+        if (!response.ok) {
+          const data = await response.json().catch(() => ({}));
+          showToast(data.message || `备份读取失败（HTTP ${response.status}）`);
+          return;
+        }
+        const data = await response.json();
+        const sessions = importedSessionsFromJson(data);
+        if (!sessions.length) {
+          showToast('备份里没有可恢复的对话');
+          return;
+        }
+        closeBackupsPanel();
+        openImportPreview(sessions, { source: 'backup' });
+      } catch (error) {
+        showToast(error instanceof Error ? error.message : '备份读取失败');
       }
     }
 
@@ -4012,6 +4264,35 @@
       };
     }
 
+    // One JSON file can come from three families; route each record to the
+    // converter that knows its shape:
+    //  - this plugin's own sessions.json / backup format (tree + currentId)
+    //  - DeepSeek official v3 chat_sessions/*.json (fragments + parent_id)
+    //  - older plain web-export JSON (role/content message list)
+    function isInternalSessionRecord(value) {
+      return !!(value && typeof value === 'object'
+        && typeof value.id === 'string' && typeof value.title === 'string'
+        && (Array.isArray(value.tree)
+          || (Array.isArray(value.messages) && value.messages.some((m) => m && typeof m.text === 'string'))));
+    }
+
+    function isOfficialV3SessionRecord(value) {
+      return !!(value && typeof value === 'object'
+        && Array.isArray(value.messages)
+        && value.messages.some((m) => m && (Array.isArray(m.fragments) || m.parent_id !== undefined)));
+    }
+
+    function convertJsonImportRecord(raw) {
+      if (!raw || typeof raw !== 'object') return null;
+      if (isInternalSessionRecord(raw)) {
+        try { return normalizeSessionRecord(raw); } catch { return null; }
+      }
+      if (isOfficialV3SessionRecord(raw)) {
+        try { return convertExportSession(raw, {}); } catch { return null; }
+      }
+      return toImportedSession(raw);
+    }
+
     function importedSessionsFromJson(json) {
       const candidates = [];
       const biz = json?.data?.biz_data;
@@ -4028,7 +4309,7 @@
       } else if (json && typeof json === 'object') {
         candidates.push(json);
       }
-      return candidates.map(toImportedSession).filter(Boolean);
+      return candidates.map(convertJsonImportRecord).filter(Boolean);
     }
 
     let importBusy = false;
@@ -4124,6 +4405,7 @@
 
     function openImportPreview(sessions, options = {}) {
       closeCapabilities(true);
+      closeBackupsPanel(true);
       if (!sessions.length) {
         showToast('没有找到可导入的对话');
         return;
@@ -4327,6 +4609,7 @@
         setView('welcome');
         clearComposers();
       }
+      allowShrinkOnNextHostSave();
       storeSessions(state.sessions);
       renderSessions();
       renderLastImport();
@@ -4554,15 +4837,15 @@
         }
         return;
       }
-      if (file.size > 64_000_000) {
-        showToast('JSON 导入文件超过 64MB');
+      if (file.size > 256_000_000) {
+        showToast('JSON 导入文件超过 256MB');
         return;
       }
       let json;
       try {
         json = JSON.parse(await file.text());
       } catch {
-        showToast('无法解析：请选择 DeepSeek 导出的 ZIP 或 JSON');
+        showToast('无法解析：请选择 DeepSeek 导出的 ZIP，或本插件的备份 JSON');
         return;
       }
       const imported = importedSessionsFromJson(json);
@@ -4636,6 +4919,7 @@
       abortSessionStream(id);
       state.sessions = state.sessions.filter((item) => item.id !== id);
       void pruneTtsCache();
+      allowShrinkOnNextHostSave();
       storeSessions(state.sessions);
       const activeDeleted = state.activeId === id;
       closeSessionMenu();
@@ -6085,9 +6369,12 @@ ${previous.text}`);
       setView(state.messages.length ? 'chat' : 'welcome');
     }
 
-    // Pull the durable copy from the host once per mount. An empty host file
-    // migrates the current localStorage sessions; a busy/fresh window keeps
-    // anything it just wrote instead of losing it to a stale response.
+    // Pull the durable copy from the host once per mount. A brand-new host
+    // file (exists === false) migrates the current localStorage sessions; an
+    // unreadable or failed response blocks saving instead of being treated as
+    // "empty", which used to let a tiny in-memory state overwrite a large
+    // history. A window that sends before hydration finishes keeps its fresh
+    // local sessions and pushes the merged list afterwards.
     async function hydrateHostSessions() {
       try {
         await hydrateHostSessionsInner();
@@ -6101,24 +6388,54 @@ ${previous.text}`);
       let data;
       try {
         const response = await fetch(new URL('sessions', API_BASE), { cache: 'no-store' });
-        if (!response.ok) return;
+        if (response.status === 404 || response.status === 501) {
+          // Standalone server without host persistence: localStorage only.
+          hostSessionsAvailable = false;
+          hostHydratedOk = false;
+          return;
+        }
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
         data = await response.json();
+        if (!data || typeof data !== 'object' || !Array.isArray(data.sessions)) {
+          throw new Error('invalid sessions payload');
+        }
       } catch {
+        hostHydratedOk = false;
+        warnHostOnce('hydrate', '历史记录读取失败，已暂停自动保存以免覆盖旧记录；请稍后重新打开聊天面板');
+        return;
+      }
+      const remote = [];
+      for (const raw of data.sessions) {
+        try {
+          const record = normalizeSessionRecord(raw);
+          if (record) remote.push(record);
+        } catch { /* skip a single damaged session */ }
+      }
+      if (data.sessions.length && !remote.length) {
+        hostHydratedOk = false;
+        warnHostOnce('hydrate', '历史记录无法解析，已暂停自动保存以免覆盖旧记录');
         return;
       }
       hostSessionsAvailable = true;
-      const remote = (Array.isArray(data.sessions) ? data.sessions : [])
-        .map(normalizeSessionRecord)
-        .filter(Boolean);
+      hostHydratedOk = true;
+      hostSavedAt = Number(data.savedAt) || 0;
+      hostHydrateEpoch += 1;
       if (!remote.length) {
-        if (state.sessions.length) scheduleHostSave(state.sessions);
+        if (state.sessions.length && data.exists === false) {
+          // Fresh host file: migrate the localStorage mirror into it.
+          scheduleHostSave(state.sessions);
+        }
         return;
       }
       const cutoff = Date.now() - 10_000;
       const merged = new Map(remote.map((session) => [session.id, session]));
+      let freshLocal = 0;
       for (const session of state.sessions) {
         const fresh = Number(session.updatedAt) > cutoff || Number(session.importedAt) > cutoff;
-        if (fresh && !merged.has(session.id)) merged.set(session.id, session);
+        if (fresh && !merged.has(session.id)) {
+          merged.set(session.id, session);
+          freshLocal += 1;
+        }
       }
       const next = [...merged.values()]
         .sort((a, b) => Number(b.updatedAt) - Number(a.updatedAt));
@@ -6137,6 +6454,7 @@ ${previous.text}`);
         setView(state.messages.length ? 'chat' : 'welcome');
       }
       renderSessions();
+      if (freshLocal) scheduleHostSave(next);
     }
 
     function newChat() {
@@ -7231,6 +7549,18 @@ ${summaryText}`);
           openExportDialog();
           return;
         }
+        if (act === 'settings-backups') {
+          void openBackupsPanel();
+          return;
+        }
+        if (act === 'backups-close') {
+          closeBackupsPanel();
+          return;
+        }
+        if (act === 'restore-backup') {
+          void restoreBackup(actionEl.dataset.backupName || '');
+          return;
+        }
         if (act === 'export-close' || act === 'export-cancel') {
           closeExportDialog();
           return;
@@ -7312,6 +7642,7 @@ ${summaryText}`);
       }
 
       if (target === editOverlay) closeEditMessage();
+      if (target === backupsEl) closeBackupsPanel();
       if (target === exportPreviewEl) closeExportDialog();
       if (target === importPreviewEl) closeImportPreview();
       if (target === overlayEl) closeSearch();
@@ -7362,6 +7693,10 @@ ${summaryText}`);
         }
         if (exportPreviewEl && !exportPreviewEl.hidden) {
           closeExportDialog();
+          return;
+        }
+        if (backupsEl && !backupsEl.hidden) {
+          closeBackupsPanel();
           return;
         }
         if (importPreviewEl && !importPreviewEl.hidden) {
@@ -7621,6 +7956,13 @@ ${summaryText}`);
       hostSaveWarnedAt = now;
       showToast('会话保存失败：刷新后改动可能丢失');
     }, { signal });
+    window.addEventListener('dsc:host-warning', (event) => {
+      const detail = event.detail || {};
+      showToast(detail.message || '历史记录同步异常，已暂停自动保存', { duration: 8000 });
+    }, { signal });
+    window.addEventListener('dsc:host-stale', () => {
+      void hydrateHostSessions();
+    }, { signal });
     $('[data-act="select-work"]').addEventListener('click', () => opts.onSelectWork?.(), { signal });
 
     renderSessions();
@@ -7654,5 +7996,5 @@ ${summaryText}`);
     };
   }
 
-  window.DSChat = { mount, version: '2.27.4' };
+  window.DSChat = { mount, version: '2.28.0' };
 })();

@@ -88,6 +88,7 @@
     work: '<rect x="3.5" y="7.5" width="17" height="12" rx="2.5"></rect><path d="M9 7.5V6a1.5 1.5 0 0 1 1.5-1.5h3A1.5 1.5 0 0 1 15 6v1.5"></path>',
     eye: '<path d="M2.5 12s3.5-6.5 9.5-6.5S21.5 12 21.5 12s-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z"></path><circle cx="12" cy="12" r="3"></circle>',
     mic: '<rect x="9" y="3" width="6" height="11" rx="3"></rect><path d="M5.5 11a6.5 6.5 0 0 0 13 0"></path><path d="M12 17.5V21"></path>',
+    history: '<path d="M4 12a8 8 0 1 0 2.3-5.6"></path><path d="M4 4.5V8h3.5"></path><path d="M12 8v4.5l3 1.8"></path>',
   };
 
   function icon(name, size) {
@@ -100,5 +101,5 @@
     return `<svg class="dsc-icon" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">${body}</svg>`;
   }
 
-  window.DSCIcons = { icon, version: '16' };
+  window.DSCIcons = { icon, version: '17' };
 })();

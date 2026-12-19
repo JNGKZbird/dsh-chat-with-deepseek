@@ -1,6 +1,6 @@
 # 和 DeepSeek 一起聊天吧！
 
-**DSH Chat with DeepSeek** · DSH DeepSeek 网页聊天复刻插件 · v0.6.7（2026-11-28）
+**DSH Chat with DeepSeek** · DSH DeepSeek 网页聊天复刻插件 · v0.7.0（2026-12-19）
 
 > 「和 DeepSeek 一起聊天吧！」（DSH Chat with DeepSeek）是 DSH 的 DeepSeek 网页聊天复刻插件。主聊天面按 chat.deepseek.com 自绘复刻；普通聊天只走宿主 ctx.llm.stream() 的单次无工具调用，只保留联网搜索；其他 DSH 工具、技能与 MCP 全部不注入。另加对话树、导航轨、全树导入/导出、TTS/ASR/识图与任意 DSH 模型支持。
 
@@ -107,7 +107,11 @@ DSH 默认是给开发者准备的 agent harness：每次对话会带工具、�
 
 链接下载走宿主代理：只允许 HTTPS，拦截本机/私网地址，最多 4 次跳转，单包 ≤512MB、120 秒；带签名的 URL 不记录、不落盘。宿主路由不可用时回退浏览器直连，失败会提示先下载 ZIP。
 
-设置 →「导出全部对话」→ 子界面选「仅文本」或「文本 + TTS 语音」。文本包是标准 v3 ZIP：manifest 首个、全树 `chat_sessions/*.json`、`current_message_id`、`chat_session_index.json`；另带 `deepseek_local.json`（keep_ids，用于本地导入保持会话 id）。TTS 包额外写 `deepseek_tts/manifest.json`（session_id/voice/message_text/file）与 WAV 原件。我们自己的导入会读扩展、把音频写回 IndexedDB 并恢复 `message.tts`；官方导入器会忽略这些扩展条目。单条对话分享/导出不做。
+设置 →「导出全部对话」→ 子界面选「仅文本」「文本 + TTS 语音」或「插件备份（JSON）」。文本包是标准 v3 ZIP：manifest 首个、全树 `chat_sessions/*.json`、`current_message_id`、`chat_session_index.json`；另带 `deepseek_local.json`（keep_ids，用于本地导入保持会话 id）。TTS 包额外写 `deepseek_tts/manifest.json`（session_id/voice/message_text/file）与 WAV 原件。我们自己的导入会读扩展、把音频写回 IndexedDB 并恢复 `message.tts`；官方导入器会忽略这些扩展条目。「插件备份（JSON）」写本插件自己的完整格式（`sessions.json` 同样的树/思考/来源/摘要/语音标记/模型），可原样导回。单条对话分享/导出不做。
+
+**格式兼容。**「导入内容」的 JSON 导入按记录形状自动识别：本插件的 `sessions.json` / 备份 JSON（含 `tree`，保留分支、思考、来源、TTS 标记、模型与置顶）、DeepSeek 官方 v3 单会话 JSON（`fragments` + `parent_id`，按 ZIP 同样的全树转换）、以及旧的网页导出 JSON（`role`/`content` 消息列表）。三种格式都走同一个导入预览与批次撤销。
+
+**本地备份与防误覆盖。** 宿主每次保存前把上一版 `sessions.json` 轮换为 `sessions.json.bak` / `.bak2` / `.bak3`（硬链接，O(1)）；设置 →「本地备份」可列出并恢复任意一份（读取后进入导入预览，可勾选要恢复的对话）。为防误覆盖：会话文件读取/解析失败时 `GET /api/sessions` 返回 500 而不是空列表，客户端读取失败期间暂停自动保存并提示；保存必须携带 `baseSavedAt`（乐观并发，文件已被别处更新则 409 `sessions_stale`）；无 `force` 时拒绝把非空历史清空或骤减到一半以下（409 `sessions_shrink`），只有用户明确的单删/批量删除/撤销导入/清理导入才带 `force: true`。
 
 ![导入预览：可选会话、状态标签与批次操作](docs/screenshots/import-preview.png)
 
@@ -135,7 +139,7 @@ DSH 默认是给开发者准备的 agent harness：每次对话会带工具、�
 
 ## 数据与隐私
 
-会话历史落在 `$DSH_HOME/dsh-deepseek-chat/sessions.json`（0600，tmp→rename 原子替换）；配置落在同目录的 `config.json`。Web 端 localStorage 只作 <3MB 的快速镜像与 standalone 兜底；DSH 内以 host 文件为准。会话数量与单会话消息条数都不设上限，只有 192MB 请求体这一物理天花板。
+会话历史落在 `$DSH_HOME/dsh-deepseek-chat/sessions.json`（0600，tmp→rename 原子替换；上一版硬链接为 `sessions.json.bak` / `.bak2` / `.bak3`）；配置落在同目录的 `config.json`。Web 端 localStorage 只作 <3MB 的快速镜像与 standalone 兜底；DSH 内以 host 文件为准。会话数量与单会话消息条数都不设上限，只有 192MB 请求体这一物理天花板。宿主读取失败时返回 500，客户端在成功水合前不会向宿主保存，并由宿主拒绝空列表/骤减覆盖（详见「导入与导出」的防误覆盖）。
 
 凭据从 DSH 解析，按顺序尝试：`ctx.credentials` 里的 `DEEPSEEK_API_KEY` → 已登录的 `deepseekAccount` token → 无凭据服务时的启动环境变量。Key 不进入网页、不写入插件配置。导入 ZIP 只读；链接导入走宿主代理，带签名 URL 不记录；TTS 音频存 IndexedDB `dsc-tts`，按剩余引用清理。插件不内置遥测，不上传会话。
 
@@ -303,7 +307,7 @@ python -m http.server 8099 --bind 127.0.0.1
 
 ### 换机器/重装怎么备份？
 
-设置 →「导出全部对话」→ 仅文本或文本+TTS；到新环境用「导入内容」恢复。TTS 包会带 WAV。
+设置 →「导出全部对话」→ 仅文本、文本+TTS 或「插件备份（JSON）」；到新环境用「导入内容」恢复。TTS 包会带 WAV；插件备份 JSON 保留分支、思考、来源、摘要与语音标记。也可在设置 →「本地备份」恢复宿主自动保留的最近 3 份历史。
 
 ### 支持鸿蒙和安卓吗？
 
@@ -325,11 +329,12 @@ ASR 是 host 0.6.0+ 的路由，必须重启 DSH，只刷新窗口不够；同�
 
 - `package.json` 的 `engines.dsh` 锁定在 `>=0.2.0-rc.1 <0.3.0-0`；DSH 升到 0.3 或正式版时，插件管理器会拒绝直接加载，需要重新验收。
 - 宿主自检：`GET /dsh-deepseek-chat/api/selfcheck` 返回插件版本、Node 版本、静态资源存在性。
-- 测试在 `tools/`（工作区，不随插件包分发）；2026-11-25 轮级对话树重构后重跑，全部通过：
+- 测试在 `tools/`（工作区，不随插件包分发）；2026-12-19（0.7.0 防误覆盖与格式兼容）重跑，全部通过：
 
 | 脚本 | 覆盖 | 结果 |
 |---|---|---|
-| `node tools/test_host_api.mjs` | Host API 契约 | PASS |
+| `node tools/test_host_api.mjs` | Host API 契约（含备份/保护/冲突） | PASS |
+| `probe_sessions_safety.py` | 读失败不覆盖/骤减拦截/强制删除/三格式导入/本地备份/备份导出 | PASS |
 | `probe_audio_attachment.py` | 音频附件/发送时 ASR | PASS |
 | `probe_export.py` | 文本/TTS 导出 | PASS |
 | `test_export_import.py` | v3 ZIP 全树导入/撤销 | PASS |

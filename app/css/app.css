@@ -4203,3 +4203,7 @@ button.dsc-settings-item:disabled {
 [class*="panelEntry"]:has(img[data-dsc-entry="1"]) [class*="panelUnpin"] {
   display: none !important;
 }
+
+.dsc-backup-row {
+  cursor: default;
+}
